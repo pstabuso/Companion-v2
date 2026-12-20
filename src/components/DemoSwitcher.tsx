@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Eye, X } from 'lucide-react';
 import { getDemoAccountChoices, isPersonCheckedIn, switchDemoUser } from '../lib/dataAccess';
 import { COMMITTEE_MAP, ROLE_LABEL, type Person } from '../lib/types';
@@ -66,7 +67,7 @@ export function DemoSwitcher({ currentUser, compact, onSwitched }: DemoSwitcherP
         <span>{compact ? 'View as' : 'Demo: View as'}</span>
       </button>
 
-      {open && (
+      {open && createPortal(
         <div
           className="fixed inset-0 z-50 flex items-end lg:items-center justify-center bg-black/40 backdrop-blur-[1px]"
           role="dialog"
@@ -76,7 +77,7 @@ export function DemoSwitcher({ currentUser, compact, onSwitched }: DemoSwitcherP
             if (e.target === e.currentTarget) handleClose();
           }}
         >
-          <div className="w-full max-w-lg max-h-[85vh] flex flex-col rounded-t-3xl lg:rounded-2xl bg-white border border-slate-200 shadow-2xl overflow-hidden">
+          <div className="w-full max-w-lg max-h-[85dvh] flex flex-col rounded-t-3xl lg:rounded-2xl bg-white border border-slate-200 shadow-2xl overflow-hidden">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
               <div>
                 <h2 className="font-display text-lg font-bold text-slate-900">View as…</h2>
@@ -122,7 +123,8 @@ export function DemoSwitcher({ currentUser, compact, onSwitched }: DemoSwitcherP
               })}
             </div>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </>
   );
