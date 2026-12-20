@@ -141,4 +141,152 @@ app.post('/api/assistant/triage', async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Google Calendar sync via Activepieces
+//
+// The browser posts PUBLIC schedule fields only. This endpoint re-validates them,
+// turns each segment into a Google Calendar event resource with a stable id, and
+// forwards the batch to the Activepieces webhook named in
+// ACTIVEPIECES_CALENDAR_WEBHOOK_URL (server env only — never sent to the browser).
+// GOOGLE_CALENDAR_ID picks the calendar (default "primary").
+//
+// PROTOTYPE LIMIT: there is no server-side session yet, so anyone who can reach
+// this endpoint can post schedule entries. Inputs are strictly validated, capped
+// and rate-limited, and only reach a calendar you choose. Production must require
+// an Overall Head session here (see README "What Must Move Server-Side").
+// ---------------------------------------------------------------------------
+
+const CAL_MAX_SEGMENTS = 60;
+const CAL_RATE_LIMIT = 20; // requests per minute per client (best effort, per instance)
+const calRateHits = new Map<string, number[]>();
+
+const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
+const YMD = /^\d{4}-\d{2}-\d{2}$/;
+const SAFE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+function cleanText(value: unknown, max: number): string {
+  return redactServerSide(String(value ?? ''))
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .trim()
+    .slice(0, max);
+}
+
+// Google Calendar event ids must use base32hex characters (0-9, a-v), length 5-1024.
+// Hex is a subset, so hex-encoding "<eventId>:<segmentId>" gives a stable, valid id:
+// the same segment always maps to the same calendar entry.
+function calendarEventId(eventId: string, segmentId: string): string {
+  return 'cmp' + Buffer.from(`${eventId}:${segmentId}`, 'utf8').toString('hex');
+}
+
+function calRateLimited(key: string): boolean {
+  const now = Date.now();
+  const hits = (calRateHits.get(key) ?? []).filter((t) => now - t < 60_000);
+  hits.push(now);
+  calRateHits.set(key, hits);
+  return hits.length > CAL_RATE_LIMIT;
+}
+
+app.post('/api/automation/calendar-sync', async (req, res) => {
+  const webhookUrl = process.env.ACTIVEPIECES_CALENDAR_WEBHOOK_URL;
+  if (!webhookUrl) {
+    return res.status(503).json({
+      ok: false,
+      configured: false,
+      error: 'Google Calendar sync is not set up (ACTIVEPIECES_CALENDAR_WEBHOOK_URL is missing).',
+    });
+  }
+
+  const clientKey = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? 'unknown').split(',')[0].trim();
+  if (calRateLimited(clientKey)) {
+    return res.status(429).json({ ok: false, error: 'Too many calendar syncs. Try again in a minute.' });
+  }
+
+  const body = req.body ?? {};
+  const mode = body.mode === 'full' ? 'full' : 'changes';
+  const eventId = String(body.eventId ?? '');
+  const date = String(body.date ?? '');
+  const upsertsIn: unknown[] = Array.isArray(body.upserts) ? body.upserts : [];
+  const deletesIn: unknown[] = Array.isArray(body.deletes) ? body.deletes : [];
+
+  if (!SAFE_ID.test(eventId) || !YMD.test(date) || Number.isNaN(Date.parse(`${date}T00:00:00Z`))) {
+    return res.status(400).json({ ok: false, error: 'Invalid event id or date.' });
+  }
+  if (upsertsIn.length > CAL_MAX_SEGMENTS || deletesIn.length > CAL_MAX_SEGMENTS) {
+    return res.status(400).json({ ok: false, error: `At most ${CAL_MAX_SEGMENTS} segments per sync.` });
+  }
+
+  const eventName = cleanText(body.eventName, 120) || 'Companion event';
+  const venueName = cleanText(body.venueName, 120);
+  const calendarId = process.env.GOOGLE_CALENDAR_ID || 'primary';
+  const eventsUrl = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`;
+
+  const upserts = [];
+  for (const raw of upsertsIn) {
+    const seg = (raw ?? {}) as Record<string, unknown>;
+    const segmentId = String(seg.segmentId ?? '');
+    const startTime = String(seg.startTime ?? '');
+    const endTime = String(seg.endTime ?? '');
+    if (!SAFE_ID.test(segmentId) || !HHMM.test(startTime) || !HHMM.test(endTime) || endTime <= startTime) {
+      return res.status(400).json({ ok: false, error: `Invalid segment ${segmentId || '(no id)'}.` });
+    }
+    const title = cleanText(seg.title, 120) || 'Session';
+    const room = cleanText(seg.room, 80);
+    const speaker = cleanText(seg.speaker, 80);
+    const id = calendarEventId(eventId, segmentId);
+    upserts.push({
+      calendarEventId: id,
+      insertUrl: eventsUrl,
+      updateUrl: `${eventsUrl}/${id}`,
+      resource: {
+        id,
+        status: 'confirmed',
+        summary: title,
+        location: [room, venueName].filter(Boolean).join(', '),
+        description: [speaker ? `Speaker: ${speaker}` : '', `${eventName} · synced from Companion`]
+          .filter(Boolean)
+          .join('\n'),
+        start: { dateTime: `${date}T${startTime}:00`, timeZone: 'Asia/Manila' },
+        end: { dateTime: `${date}T${endTime}:00`, timeZone: 'Asia/Manila' },
+      },
+    });
+  }
+
+  const deletes = [];
+  for (const raw of deletesIn) {
+    const segmentId = String(raw ?? '');
+    if (!SAFE_ID.test(segmentId)) {
+      return res.status(400).json({ ok: false, error: 'Invalid deleted segment id.' });
+    }
+    const id = calendarEventId(eventId, segmentId);
+    deletes.push({ calendarEventId: id, deleteUrl: `${eventsUrl}/${id}` });
+  }
+
+  if (upserts.length === 0 && deletes.length === 0) {
+    return res.json({ ok: true, upserted: 0, deleted: 0 });
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  const started = Date.now();
+  try {
+    const resp = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: 'companion', mode, eventName, date, calendarId, upserts, deletes }),
+      signal: controller.signal,
+    });
+    // Metadata-only log (no schedule content).
+    console.log('calendar-sync', { status: resp.status, ms: Date.now() - started, up: upserts.length, del: deletes.length });
+    if (!resp.ok) {
+      return res.status(502).json({ ok: false, error: `Activepieces webhook answered HTTP ${resp.status}.` });
+    }
+    return res.json({ ok: true, upserted: upserts.length, deleted: deletes.length });
+  } catch (err) {
+    console.error('calendar-sync error:', err instanceof Error ? err.name : 'UnknownError');
+    return res.status(502).json({ ok: false, error: 'Could not reach the Activepieces webhook.' });
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
 export default app;

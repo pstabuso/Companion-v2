@@ -51,6 +51,7 @@ import {
   toManilaIso,
 } from '../lib/rules';
 import { PWAInstallButton } from './PWAInstall';
+import { buildCalendarSyncPayload, getLastCalendarSyncResult, sendCalendarSync } from '../lib/calendarSync';
 import {
   COMMITTEES,
   ROLE_LABEL,
@@ -630,6 +631,8 @@ export function EventSetupView({ currentUser }: { currentUser: Person }) {
   const [savedMsg, setSavedMsg] = useState('');
   const [purgeMsg, setPurgeMsg] = useState('');
   const [lastPurge, setLastPurge] = useState<RetentionPurgeSummary | null>(null);
+  const [calSyncBusy, setCalSyncBusy] = useState(false);
+  const [calSyncMsg, setCalSyncMsg] = useState('');
 
   const pendingDelete = getPendingDeletedSegment(currentUser);
   const versions = getEventVersionsForOh(currentUser);
@@ -1123,6 +1126,42 @@ export function EventSetupView({ currentUser }: { currentUser: Person }) {
             </button>
           </div>
         ))}
+      </div>
+
+      {/* Google Calendar sync (Activepieces) */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3">
+        <h2 className="font-display text-lg font-bold text-slate-900">Google Calendar sync</h2>
+        <p className="text-xs text-slate-500">
+          Every saved schedule change is sent to the event's Google Calendar automatically. Only public schedule
+          details are sent (title, time, room, speaker, venue), never tech notes, Wi-Fi or anyone's personal data.
+          Use this button for the first sync, or to resend the whole saved schedule.
+        </p>
+        <button
+          type="button"
+          disabled={calSyncBusy}
+          onClick={async () => {
+            const saved = getEventSetupForOh(currentUser);
+            const payload = saved ? buildCalendarSyncPayload(null, saved) : null;
+            if (!payload) {
+              setCalSyncMsg('Nothing to sync.');
+              return;
+            }
+            setCalSyncBusy(true);
+            setCalSyncMsg('');
+            const res = await sendCalendarSync(payload);
+            setCalSyncBusy(false);
+            setCalSyncMsg(res.message);
+          }}
+          className="min-h-[44px] inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+        >
+          <RotateCcw className="w-4 h-4" />
+          {calSyncBusy ? 'Syncing…' : 'Sync whole schedule now'}
+        </button>
+        {(calSyncMsg || getLastCalendarSyncResult()) && (
+          <p className="text-xs text-slate-700" role="status">
+            {calSyncMsg || `Last automatic sync: ${getLastCalendarSyncResult()?.message}`}
+          </p>
+        )}
       </div>
 
       {/* Version history with Restore */}

@@ -21,3 +21,7 @@ Companion is a phone-first campus event assistant prototype built with **React**
 
 4. **Verifiable Document & QR Signing**
    - Replace the demo signing key with a server-held secret HMAC key stored in environment secrets.
+
+## Automations
+
+- **Schedule changes → Google Calendar** (Activepieces): see [`docs/automation-google-calendar.md`](docs/automation-google-calendar.md).

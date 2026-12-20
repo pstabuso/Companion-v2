@@ -13,6 +13,7 @@ import {
   verifyQrPayload,
 } from './rules';
 import { createSeedState } from './seed';
+import { queueCalendarSync } from './calendarSync';
 import {
   EVENT_UPDATE_BATCH_WINDOW_MS,
   EVENT_UPDATE_UNSEEN_EMAIL_DELAY_MS,
@@ -417,6 +418,10 @@ function recordEventChangesIntoState(
   if (diffs.length === 0) {
     return { updatesCreated: 0, updatesMerged: 0, notifiedCount: 0, summary: 'No changes detected.' };
   }
+
+  // Mirror public schedule changes to Google Calendar (via the server + Activepieces).
+  // Skipped inside the self-test sandbox so test runs never reach the network.
+  if (!isIsolatedSandbox) queueCalendarSync(prevEvent, nextEvent);
 
   // Save version snapshot for restore history (capped at 20)
   const snapshot: EventVersionSnapshot = {
