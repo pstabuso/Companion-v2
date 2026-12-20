@@ -198,7 +198,7 @@ export function ChatView({ currentUser, onNavigate, onOpenSos }: ChatViewProps) 
         actionPreview: {
           id: `act-${Date.now()}`,
           toolName: outcome.toolName,
-          toolArgs: {},
+          toolArgs: outcome.toolArgs ?? {},
           title: outcome.previewTitle || `Run ${outcome.toolName}`,
           summary: outcome.previewSummary || 'Tap Confirm to proceed.',
         },

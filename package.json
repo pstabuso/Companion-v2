@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/lib/rules.test.ts src/lib/db.test.ts src/lib/calendarSync.test.ts"
+    "test": "tsx --test src/lib/rules.test.ts src/lib/db.test.ts src/lib/calendarSync.test.ts src/lib/chatAssistant.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

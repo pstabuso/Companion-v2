@@ -347,6 +347,14 @@ export interface TriageResult {
   sosKind?: 'medical' | 'safety' | 'urgent';
 }
 
+/** Whole-word keyword match, so short keywords like "or" or "cr" don't match inside "report" or "describe". */
+export function hasKeyword(lowerText: string, keyword: string): boolean {
+  const kw = keyword.toLowerCase().trim();
+  if (!kw) return false;
+  const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|[^a-z0-9])${escaped}($|[^a-z0-9])`, 'i').test(lowerText);
+}
+
 export function keywordFallbackTriage(
   message: string,
   person: Person,
@@ -449,7 +457,7 @@ export function keywordFallbackTriage(
     if (fName.includes('restroom')) aliases.push('cr', 'bathroom', 'toilet', 'restroom', 'comfort room');
     if (fName.includes('clinic')) aliases.push('clinic', 'first aid', 'nurse', 'medical room');
     if (fName.includes('prayer')) aliases.push('prayer', 'chapel', 'quiet room');
-    const matched = [...keywords, ...aliases].some((k) => lower.includes(k));
+    const matched = [...keywords, ...aliases].some((k) => hasKeyword(lower, k));
     if (matched) {
       return {
         kind: 'answer',
@@ -656,7 +664,7 @@ export function keywordFallbackTriage(
   for (const faq of event.faqs) {
     let score = 0;
     for (const kw of faq.keywords) {
-      if (lower.includes(kw.toLowerCase())) score += 2;
+      if (hasKeyword(lower, kw)) score += 2;
     }
     const qWords = faq.question.toLowerCase().split(/\W+/).filter((w) => w.length > 3);
     for (const w of qWords) {
@@ -675,6 +683,18 @@ export function keywordFallbackTriage(
     };
   }
 
+  // A plain "report a problem" request opens the form instead of guessing a category
+  if (/^(please\s+)?(i want to\s+|i'?d like to\s+)?(report a problem|report an issue|report problem|report issue|report)[.!?]*$/i.test(lower)) {
+    return {
+      kind: 'action',
+      reply: 'I can open the problem report form for you.',
+      toolName: 'startReport',
+      toolArgs: {},
+      previewTitle: 'Open Problem Report Form',
+      previewSummary: 'Choose from problems available to your role and submit a ticket.',
+    };
+  }
+
   // Problem catalog matching (strictly role-filtered)
   const allowedProblems = getAllowedProblemsForRole(person.role);
   let bestProblem = null;
@@ -683,7 +703,7 @@ export function keywordFallbackTriage(
     if (item.actionType === 'ANSWER' || item.actionType === 'IGNORE') continue;
     let score = 0;
     for (const kw of item.keywords) {
-      if (lower.includes(kw.toLowerCase())) score += 2;
+      if (hasKeyword(lower, kw)) score += 2;
     }
     if (lower.includes(item.id.toLowerCase())) score += 5;
     if (score > bestProbScore) {
@@ -713,7 +733,7 @@ export function keywordFallbackTriage(
 
   // Fallback for unknown questions
   const anyStaffProblem = PROBLEM_CATALOG.find(
-    (p) => !p.participantAllowed && p.keywords.some((k) => lower.includes(k)),
+    (p) => !p.participantAllowed && p.keywords.some((k) => hasKeyword(lower, k)),
   );
   if (anyStaffProblem && person.role === 'participant') {
     return {

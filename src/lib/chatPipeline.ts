@@ -31,7 +31,20 @@ import {
   isPrivacyQuestion,
   type SanitizedAiPayload,
 } from './privacy';
-import { formatManilaDateTime } from './rules';
+import { formatManilaDateTime, keywordFallbackTriage, type TriageResult } from './rules';
+import {
+  helpReply,
+  isGreetingOrHelp,
+  isReadOnlyToolCall,
+  isWhatsNextQuestion,
+  mayUseTool,
+  roleLabel,
+  roleRefusalReply,
+  unsureReply,
+  whatsNextReply,
+} from './localAssistant';
+import { executeAssistantTool } from './tools';
+import { getDemoNowMs } from './dataAccess';
 import type { Person } from './types';
 
 export interface AiTriageResponse {
@@ -61,9 +74,55 @@ export interface PipelineOutcome {
   reply: string;
   problemId?: string;
   toolName?: string;
+  toolArgs?: Record<string, unknown>;
   previewTitle?: string;
   previewSummary?: string;
   sosKind?: 'medical' | 'safety' | 'urgent';
+}
+
+const LOCAL_REASON = 'Answered on your device from data your role can see';
+
+function localText(reply: string, sourceTag: string, kind: PipelineOutcome['kind'] = 'text'): PipelineOutcome {
+  return {
+    ok: true,
+    sentToAi: false,
+    notSentToAiReason: LOCAL_REASON,
+    redactedCount: 0,
+    outputBlocked: false,
+    outputBlockReasons: [],
+    aiGenerated: false,
+    sourceTag,
+    kind,
+    reply,
+  };
+}
+
+/** Turns a local keyword triage result into a role-checked outcome (runs read-only tools right away). */
+async function resolveLocalTriage(actor: Person, tr: TriageResult): Promise<PipelineOutcome> {
+  if (tr.kind === 'action' && tr.toolName) {
+    const args = tr.toolArgs ?? {};
+    if (!mayUseTool(actor, tr.toolName)) {
+      return { ...localText(roleRefusalReply(actor), 'Role Guard'), refused: true, refusalCode: 'ROLE_REQUIRED' };
+    }
+    if (isReadOnlyToolCall(tr.toolName, args)) {
+      const res = await executeAssistantTool(actor, tr.toolName, args);
+      return localText(res.summary, `${roleLabel(actor)} tools`);
+    }
+    return {
+      ...localText(tr.reply, 'Action Preview', 'action_preview'),
+      toolName: tr.toolName,
+      toolArgs: args,
+      previewTitle: tr.previewTitle || `Run ${tr.toolName}`,
+      previewSummary: tr.previewSummary || 'Confirm to proceed.',
+    };
+  }
+  if (tr.kind === 'problem' && tr.problemId) {
+    return { ...localText(tr.reply, 'Problem Report Preview', 'problem_confirm'), problemId: tr.problemId };
+  }
+  if (tr.kind === 'answer') {
+    return localText(tr.reply, tr.sourceSection || 'Event Info');
+  }
+  return localText(unsureReply(actor, tr.reply), 'Companion', 'unsure');
 }
 
 export type FetchLike = (url: string, init: RequestInit) => Promise<{ ok: boolean; json: () => Promise<unknown> }>;
@@ -254,6 +313,28 @@ export async function runSafeChatPipeline(
     };
   }
 
+  // 3d. Local, role-aware answers (no AI needed, nothing leaves the device)
+  if (isGreetingOrHelp(trimmed)) {
+    return localText(helpReply(actor), 'Companion');
+  }
+  if (isWhatsNextQuestion(trimmed)) {
+    return localText(whatsNextReply(getEventPublicInfo(), getDemoNowMs()), 'Schedule');
+  }
+  if (/\b(wi-?fi|ssid|hotspot|internet password)\b/i.test(trimmed)) {
+    const res = await executeAssistantTool(actor, 'getEventInfo', { section: 'wifi' });
+    return localText(res.summary, 'Wi-Fi');
+  }
+  const localTriage = keywordFallbackTriage(
+    trimmed,
+    actor,
+    getEventPublicInfo(),
+    isPersonCheckedIn(actor.id),
+    getAllKnownNamesForRedaction(),
+  );
+  if (localTriage.kind === 'action') {
+    return resolveLocalTriage(actor, localTriage);
+  }
+
   // 4. Rate limit check (20 AI-handled messages / hour)
   if (!opts?.skipRateLimit) {
     const rate = checkAndRecordAiRateLimit(actor.id);
@@ -307,18 +388,9 @@ export async function runSafeChatPipeline(
   }
 
   if (!aiResult) {
-    return {
-      ok: true,
-      sentToAi,
-      redactedCount: redaction.counts.total,
-      outgoingPayload: payload,
-      outputBlocked: false,
-      outputBlockReasons: [],
-      aiGenerated: false,
-      sourceTag: 'Fallback',
-      kind: 'unsure',
-      reply: "I don't know, ask the Secretariat desk.",
-    };
+    // AI unavailable (no key, offline or error): answer from local event info and role tools instead.
+    const local = await resolveLocalTriage(actor, localTriage);
+    return { ...local, sentToAi: false, redactedCount: redaction.counts.total, outgoingPayload: payload };
   }
 
   // 7. Output filter: scan AI reply for emails, phones, student IDs, QR/doc codes, other people's names
